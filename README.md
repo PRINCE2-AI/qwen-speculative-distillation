@@ -19,6 +19,20 @@ The 128-token generation cap and strict answer parser limit the reported GSM8K a
 
 The Kaggle outputs include benchmark CSVs, plots and trained LoRA adapters. Access follows the notebook's sharing settings. [GSM8K run](https://www.kaggle.com/code/primce1/qwen-draft-distillation-and-speculative-decoding/output?scriptVersionId=383814264) · [MBPP run](https://www.kaggle.com/code/primce1/qwen-draft-distillation-and-speculative-decoding/output?scriptVersionId=383814455)
 
+## Latency profiling
+
+A follow-up on 16 fixed GSM8K prompts used three shuffled timing repeats, draft length 5, and the same trained Reverse KL adapter. The full 64-prompt comparison above measured higher target-only throughput. The smaller profile measured the following results.
+
+| Variant | Median tok/s | Median request latency | Acceptance |
+|---|---:|---:|---:|
+| Target-only | 23.03 | 5.38 s | — |
+| Stock draft | 23.72 | 5.28 s | 72.3% |
+| Reverse KL | 24.28 | 5.16 s | 74.2% |
+
+Reverse KL delivered 5.4% higher median throughput than target-only in this 16-prompt profile. In a separate four-prompt CUDA-event pass, its mean request spent 3.86 s in draft generation and 1.08 s in target verification. Sampling, cache handling and host gaps accounted for approximately 0.054 s. Forward-call intervals can include stream idle time.
+
+[Latency chart](results/latency_breakdown.png) · [Summary CSV](results/profile_summary.csv) · [Stage timings](results/stage_timings.csv) · [Profiler notebook](kaggle-profile.ipynb) · [Kaggle outputs and GPU trace](https://www.kaggle.com/code/primce1/qwen-gsm8k-latency-profile/output?scriptVersionId=383851258)
+
 ## Kaggle
 
 Import the standalone notebook `kaggle.ipynb`, select a GPU accelerator, and turn on Internet for model, dataset and package downloads. The preflight uses one GPU, including on a multiple-GPU instance. The notebook contains its source and requires no GitHub repository or API token. See [Kaggle Notebook session options](https://www.kaggle.com/docs/notebooks).
