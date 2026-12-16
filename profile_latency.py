@@ -21,16 +21,33 @@ def csv_write(path, rows):
         writer.writerows(rows)
 
 
-def timed_generate(target, draft, prompt, stop, seed, args):
+def timed_generate(target, draft, prompt, stop, seed, args, *, optimized=False, count_calls=False):
     rng = exp.generator(seed)
+    draft_calls = 0
+    advance = exp.advance
+
+    def counted(model, tokens, cache=None):
+        nonlocal draft_calls
+        if model is draft:
+            draft_calls += 1
+        return advance(model, tokens, cache)
+
+    def decode():
+        return exp.generate(target, prompt, args.tokens, stop, args.temperature, rng,
+                            draft, args.gamma if draft is not None else 0,
+                            defer_last_draft=optimized)
+
     torch.cuda.synchronize()
     start = time.perf_counter()
-    output, proposed, accepted, rounds = exp.generate(
-        target, prompt, args.tokens, stop, args.temperature, rng,
-        draft, args.gamma if draft is not None else 0)
+    if count_calls:
+        with patch.object(exp, "advance", counted):
+            output, proposed, accepted, rounds = decode()
+    else:
+        output, proposed, accepted, rounds = decode()
     torch.cuda.synchronize()
     return {"seconds": time.perf_counter() - start, "tokens": len(output),
-            "proposed": proposed, "accepted": accepted, "rounds": rounds}
+            "proposed": proposed, "accepted": accepted, "rounds": rounds,
+            "draft_forward_calls": draft_calls if count_calls else None}
 
 
 def stage_profile(target, draft, prompt, stop, seed, args):
@@ -97,7 +114,8 @@ def summarize(timings, stages, args):
     import matplotlib.pyplot as plt
 
     summary = []
-    variants = ["target_only", "stock", "reverse_kl"]
+    variants = ["target_only", "reverse_kl", "reverse_kl_optimized"] if args.compare_optimization else [
+        "target_only", "stock", "reverse_kl"]
     for name in variants:
         rows = [row for row in timings if row["variant"] == name]
         throughputs = []
@@ -111,7 +129,10 @@ def summarize(timings, stages, args):
                         "repeat_tokens_per_second": ";".join(f"{x:.4f}" for x in throughputs),
                         "median_request_ms": 1000 * statistics.median(x["seconds"] for x in rows),
                         "acceptance_rate": accepted / proposed if proposed else "",
-                        "accepted_per_round": accepted / sum(x["rounds"] for x in rows) if proposed else ""})
+                        "accepted_per_round": accepted / sum(x["rounds"] for x in rows) if proposed else "",
+                        "draft_calls_per_token": (sum(x["draft_forward_calls"] for x in rows)
+                                                  / sum(x["tokens"] for x in rows))
+                        if args.compare_optimization else ""})
     csv_write(args.out / "profile_summary.csv", summary)
     labels = ["target_prefill", "draft_prefill", "target_decode", "target_verification",
               "draft_generation", "sampling_cache_and_host_gaps"]
@@ -119,30 +140,42 @@ def summarize(timings, stages, args):
     axes[0].bar(variants, [x["median_tokens_per_second"] for x in summary], color="#267786")
     axes[0].set_ylabel("Median throughput across repeats (tokens/s)")
     bottom = [0.0] * len(variants)
-    for stage in labels:
-        averages = [statistics.mean(r[stage] for r in stages if r["variant"] == name)
-                    for name in variants]
-        if any(averages):
-            axes[1].bar(variants, averages, bottom=bottom, label=stage.replace("_", " "))
-            bottom = [a + b for a, b in zip(averages, bottom)]
-    axes[1].set_ylabel("Mean profiled CUDA stream time per prompt (ms)")
-    axes[1].legend(fontsize=8)
+    if args.compare_optimization:
+        axes[1].bar(variants, [row["draft_calls_per_token"] for row in summary], color="#267786")
+        axes[1].set_ylabel("Draft forward calls per output token")
+        for axis in axes:
+            axis.tick_params(axis="x", labelrotation=12)
+    else:
+        for stage in labels:
+            averages = [statistics.mean(r[stage] for r in stages if r["variant"] == name)
+                        for name in variants]
+            if any(averages):
+                axes[1].bar(variants, averages, bottom=bottom, label=stage.replace("_", " "))
+                bottom = [a + b for a, b in zip(averages, bottom)]
+        axes[1].set_ylabel("Mean profiled CUDA stream time per prompt (ms)")
+        axes[1].legend(fontsize=8)
     fig.savefig(args.out / "latency_breakdown.png", dpi=160)
     plt.close(fig)
 
     lines = ["# GSM8K latency profile", "",
-             "| Variant | Median tok/s | Median request ms | Acceptance | Accepted per verification round |",
-             "|---|---:|---:|---:|---:|"]
+             "| Variant | Median tok/s | Median request ms | Acceptance | Accepted per verification round | Draft calls / token |",
+             "|---|---:|---:|---:|---:|---:|"]
     baseline = summary[0]["median_tokens_per_second"]
     for row in summary:
         acceptance = f"{100 * row['acceptance_rate']:.1f}%" if row["acceptance_rate"] != "" else "—"
         rounds = f"{row['accepted_per_round']:.2f}" if row["accepted_per_round"] != "" else "—"
+        calls = f"{row['draft_calls_per_token']:.3f}" if row["draft_calls_per_token"] != "" else "—"
         lines.append(f"| {row['variant']} | {row['median_tokens_per_second']:.2f} | "
-                     f"{row['median_request_ms']:.1f} | {acceptance} | {rounds} |")
-    lines += ["", f"Reverse KL / target-only throughput: {summary[-1]['median_tokens_per_second'] / baseline:.3f}×.",
-              "", "The stage totals use CUDA events in a separate pass. The sampling/cache category "
-              "also contains host dispatch and idle gaps between model calls. It is not a kernel-time estimate.",
-              "The Chrome trace and operator table provide a separate view of synchronization and dispatch."]
+                     f"{row['median_request_ms']:.1f} | {acceptance} | {rounds} | {calls} |")
+    final_throughput = summary[-1]["median_tokens_per_second"]
+    lines += ["", f"{summary[-1]['variant']} / target-only throughput: {final_throughput / baseline:.3f}×."]
+    if args.compare_optimization:
+        lines += [f"Optimized / original Reverse KL throughput: "
+                  f"{final_throughput / summary[1]['median_tokens_per_second']:.3f}×."]
+    else:
+        lines += ["", "The stage totals use CUDA events in a separate pass. The sampling/cache category "
+                  "also contains host dispatch and idle gaps between model calls. It is not a kernel-time estimate.",
+                  "The Chrome trace and operator table provide a separate view of synchronization and dispatch."]
     report = "\n".join(lines) + "\n"
     (args.out / "profile_summary.md").write_text(report, encoding="utf-8")
     print(report, flush=True)
@@ -161,6 +194,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--gamma", type=int, default=5)
+    parser.add_argument("--compare-optimization", action="store_true")
     args = parser.parse_args()
     if min(args.prompts, args.profile_prompts, args.repeats, args.tokens, args.gamma) < 1:
         parser.error("Counts and token limits must be positive.")
@@ -175,8 +209,6 @@ def main():
     model_settings = {"torch_dtype": torch.float16, "attn_implementation": "sdpa"}
     target = AutoModelForCausalLM.from_pretrained(
         config["target"], revision=config["target_commit"], **model_settings).cuda().eval()
-    stock = AutoModelForCausalLM.from_pretrained(
-        config["draft"], revision=config["draft_commit"], **model_settings).eval()
     reverse = AutoModelForCausalLM.from_pretrained(
         config["draft"], revision=config["draft_commit"], **model_settings)
     reverse = PeftModel.from_pretrained(reverse, args.adapter).eval().merge_and_unload(safe_merge=True)
@@ -186,11 +218,17 @@ def main():
     picked = test.shuffle(seed=args.seed).select(range(args.prompts))
     prompts = [exp.encode(tokenizer, row["question"], "math") for row in picked]
     stop = set(target.generation_config.eos_token_id)
-    variants = {"target_only": None, "stock": stock, "reverse_kl": reverse}
+    if args.compare_optimization:
+        variants = {"target_only": None, "reverse_kl": reverse, "reverse_kl_optimized": reverse}
+    else:
+        stock = AutoModelForCausalLM.from_pretrained(
+            config["draft"], revision=config["draft_commit"], **model_settings).eval()
+        variants = {"target_only": None, "stock": stock, "reverse_kl": reverse}
     exp.atomic_json(args.out / "profile_config.json", {
         "original_run": config, "gpu": torch.cuda.get_device_name(), "torch": torch.__version__,
         "prompts": args.prompts, "profile_prompts": args.profile_prompts, "repeats": args.repeats,
         "tokens": args.tokens, "gamma": args.gamma, "questions": picked["question"],
+        "compare_optimization": args.compare_optimization,
     })
 
     timings = []
@@ -199,13 +237,16 @@ def main():
         random.Random(args.seed + repeat).shuffle(order)
         for name in order:
             draft = variants[name]
+            optimized = name == "reverse_kl_optimized"
             if draft is not None:
                 draft.cuda()
             exp.generate(target, prompts[0], 8, stop, args.temperature,
-                         exp.generator(args.seed), draft, args.gamma if draft is not None else 0)
+                         exp.generator(args.seed), draft, args.gamma if draft is not None else 0,
+                         defer_last_draft=optimized)
             for index, prompt in enumerate(prompts):
                 row = timed_generate(target, draft, prompt, stop,
-                                     args.seed + repeat * len(prompts) + index, args)
+                                     args.seed + repeat * len(prompts) + index, args,
+                                     optimized=optimized, count_calls=args.compare_optimization)
                 timings.append({"variant": name, "repeat": repeat, "prompt": index, **row})
             if draft is not None:
                 draft.cpu()
@@ -213,6 +254,9 @@ def main():
             print(f"Timing repeat {repeat + 1}/{args.repeats}: {name} finished", flush=True)
 
     stages = []
+    if args.compare_optimization:
+        summarize(timings, stages, args)
+        return
     keys = ["target_prefill", "draft_prefill", "target_decode", "target_verification",
             "draft_generation", "sampling_cache_and_host_gaps"]
     for name, draft in variants.items():

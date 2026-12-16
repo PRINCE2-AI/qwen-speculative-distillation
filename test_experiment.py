@@ -1,9 +1,11 @@
 """CPU correctness checks for the sampler and distillation objectives."""
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+import experiment
 from experiment import divergence, generate
 
 
@@ -58,6 +60,31 @@ class SamplerTests(unittest.TestCase):
         draft = ScriptedModel([5])
         self.assertEqual(generate(self.target, self.prompt, 10, {1}, 0.7,
                                   self.rng, draft, 3), ([1], 3, 0, 1))
+
+    def test_deferred_draft_matches_reference_and_reduces_calls(self):
+        cases = (
+            ([1, 2, 3, 4, 0], set(), 13, 3),  # Full blocks and bonus tokens.
+            ([1, 2, 5, 4, 0], set(), 13, 3),  # Reject the uncached last proposal.
+            ([1, 5, 3, 4, 0], set(), 13, 3),  # Reject before the last proposal.
+            ([1, 2, 3, 4, 0], {2}, 13, 3),   # Accepted EOS.
+            ([5], {1}, 13, 3),               # EOS emitted by a correction.
+            ([1, 2, 3, 4, 0], {4}, 13, 3),   # EOS emitted as a bonus.
+            ([1, 2, 3, 4, 0], set(), 1, 1),   # Stop at the token limit.
+        )
+        for script, stop, limit, gamma in cases:
+            with self.subTest(script=script, stop=stop, limit=limit, gamma=gamma):
+                draft = ScriptedModel(script)
+                outputs, calls = [], []
+                for deferred in (False, True):
+                    with patch.object(experiment, "advance", wraps=experiment.advance) as advance:
+                        outputs.append(generate(self.target, self.prompt, limit, stop, 0.7,
+                                                torch.Generator().manual_seed(42), draft, gamma,
+                                                defer_last_draft=deferred))
+                    calls.append(sum(call.args[0] is draft for call in advance.call_args_list))
+                self.assertEqual(outputs[0], outputs[1])
+                self.assertLessEqual(calls[1], calls[0])
+                if not stop:
+                    self.assertLess(calls[1], calls[0])
 
     def test_sampling_marginal(self):
         class SoftModel:

@@ -41,7 +41,8 @@ def advance(model, tokens, cache=None):
 
 
 @torch.inference_mode()
-def generate(target, prompt, limit, stop, temperature, rng, draft=None, gamma=0):
+def generate(target, prompt, limit, stop, temperature, rng, draft=None, gamma=0,
+             *, defer_last_draft=False):
     """Sample from the target, optionally using speculative rejection sampling."""
     prefix_length = prompt.shape[1]
     target_logits, target_cache = advance(target, prompt)
@@ -69,13 +70,14 @@ def generate(target, prompt, limit, stop, temperature, rng, draft=None, gamma=0)
         # token behind, so it processes that token with the next proposal block.
         prefix_end = prefix_length + len(output)
         proposals, draft_probs, proposal_ids = [], [], []
-        for _ in range(min(gamma, remaining)):
+        proposal_count = min(gamma, remaining)
+        for position in range(proposal_count):
             q = probabilities(draft_next, temperature)
             token = draw(q, rng)
             proposals.append(token)
             draft_probs.append(q)
             proposal_ids.append(token.item())
-            if proposal_ids[-1] in stop:
+            if proposal_ids[-1] in stop or (defer_last_draft and position + 1 == proposal_count):
                 break
             draft_logits, draft_cache = advance(draft, token, draft_cache)
             draft_next = draft_logits[:, -1]
@@ -97,17 +99,21 @@ def generate(target, prompt, limit, stop, temperature, rng, draft=None, gamma=0)
 
             # The replacement is sampled from the residual target distribution.
             next_token = draw((p - q).clamp_min(0), rng)
+            draft_input = next_token
             target_cache.crop(prefix_end + index)
             draft_cache.crop(prefix_end + index)
             break
         else:
             next_token = draw(probabilities(verified[:, -1], temperature), rng)
+            # An accepted EOS or a full token budget has already returned above.
+            # A full block therefore has one uncached draft token to process.
+            draft_input = torch.cat([proposals[-1], next_token], dim=1) if defer_last_draft else next_token
 
         output.append(next_token.item())
         if output[-1] in stop or len(output) == limit:
             break
         pending = next_token
-        draft_logits, draft_cache = advance(draft, next_token, draft_cache)
+        draft_logits, draft_cache = advance(draft, draft_input, draft_cache)
         draft_next = draft_logits[:, -1]
 
     return output, drafted, accepted, rounds
