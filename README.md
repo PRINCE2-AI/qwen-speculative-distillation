@@ -1,0 +1,52 @@
+# Speculative decoding with a distilled Qwen draft
+
+Train Qwen2.5-0.5B-Instruct LoRA adapters against a frozen Qwen2.5-3B-Instruct target and compare each against the stock draft and target alone. The experiment follows the draft-generated trajectory idea from [DistillSpec](https://proceedings.iclr.cc/paper_files/paper/2024/hash/8766fbc68e1ed1cdef712ce273e0a363-Abstract-Conference.html).
+
+![Three stages of speculative decoding: propose, verify, and commit](decoder-flow.gif)
+
+## Kaggle T4 results
+
+Both experiments used FP16 and batch size one. The table compares the stock and reverse-KL drafts at the same draft length, selected by the fastest speculative configuration on each dataset.
+
+| Dataset | Held-out prompts | Draft length | Stock acceptance | Reverse-KL acceptance | Stock tok/s | Reverse-KL tok/s | Target-only tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| GSM8K | 64 | 5 | 74.1% | 75.7% | 23.93 | 24.01 | 25.68 |
+| MBPP | 48 | 3 | 73.4% | 73.7% | 22.94 | 22.99 | 26.99 |
+
+Reverse KL improved acceptance by 1.6 percentage points on GSM8K and 0.3 on MBPP for these configurations. Target-only decoding had the highest measured throughput on both datasets. Each condition ran once, so the small throughput differences between draft variants need repeat measurements.
+
+The 128-token generation cap and strict answer parser limit the reported GSM8K accuracy. MBPP measures decoding performance and saves completions. It does not report pass@1.
+
+The Kaggle outputs include benchmark CSVs, plots and trained LoRA adapters. Access follows the notebook's sharing settings. [GSM8K run](https://www.kaggle.com/code/primce1/qwen-draft-distillation-and-speculative-decoding/output?scriptVersionId=383814264) · [MBPP run](https://www.kaggle.com/code/primce1/qwen-draft-distillation-and-speculative-decoding/output?scriptVersionId=383814455)
+
+## Kaggle
+
+Import the standalone notebook `kaggle.ipynb`, select a GPU accelerator, and turn on Internet for model, dataset and package downloads. The preflight uses one GPU, including on a multiple-GPU instance. The notebook contains its source and requires no GitHub repository or API token. See [Kaggle Notebook session options](https://www.kaggle.com/docs/notebooks).
+
+Run with `PROFILE = "smoke"` first. Set it to `"math"` for the main GSM8K run or `"code"` for a separate MBPP run. Both can share the same base draft weights. The final notebook cell packages artifacts from the selected run. Use Kaggle Save Version with Run All to persist those artifacts.
+
+From a CUDA-enabled terminal, install CUDA PyTorch for your environment, then run:
+
+```bash
+python -m pip install -r requirements.txt
+python -m unittest -v
+python experiment.py --out results/math
+python experiment.py --out results/code --domain code --train 120 --evaluate 48
+```
+
+The math defaults use 256 training trajectories and 64 held-out prompts to limit initial GPU usage. A larger math run can use `--train 1024 --evaluate 200 --repeats 3`. Pick a new output directory when changing parameters. Reusing an identical run directory resumes finished rollouts, adapters and benchmark conditions. An interrupted adapter trains again from the beginning. For reproducibility across machines, pass immutable dataset and model revisions and use matching PyTorch and GPU setups.
+
+## Experiment design
+
+- The stock draft samples a fixed rollout set from the training split at temperature 0.7. All three objectives train on the same rollouts, data order and LoRA initialization. These trajectories are sampled from the initial draft once and reused. Online policy refresh is outside this experiment.
+- Teacher and student distributions use every vocabulary entry at completion prediction positions. The frozen teacher recomputes logits for each training example. Forward KL is target-to-draft, reverse KL is draft-to-target, and JSD uses the mean distribution. There is no top-k truncation.
+- The sampler verifies draft blocks, samples a residual correction on rejection, rolls back both caches, and uses a target bonus token when a full block is accepted. The next target call processes the prior round's correction or bonus alongside the new draft block.
+- Each adapter is merged before benchmarking. The target and draft use FP16, batch size one and identical prompt formatting and generation limits. The warm-up is excluded. Timings include CUDA synchronization at request boundaries, prefill and autoregressive generation. Peak allocated memory is the PyTorch high-water mark after warm-up with the models resident.
+- Acceptance uses all proposed tokens as the denominator, including unused proposals after the first rejection. Accepted tokens per round excludes bonus/correction tokens. Speedup is measured against the same target-only loop. The sampler preserves the target distribution in exact arithmetic, while FP16 kernels can introduce small numerical differences. Individual sampled answers can differ across variants.
+- GSM8K numeric accuracy is a secondary metric with a strict `####` answer parser and separate parse rate. The MBPP profile reports decoding metrics and saves completions for later evaluation. It does not execute generated code or report pass@1. The math and code adapters are independently trained and can be selected by loading the desired adapter folder onto the same base draft.
+
+## Artifacts
+
+`config.json` records configuration, model commits, prompt fingerprint and hardware. `rollouts.json` stores the stock draft trajectories. The adapter folders contain LoRA checkpoints and losses. `benchmark.csv`, `benchmark.md`, and `benchmark.png` contain the aggregate measurements. Per-condition JSON files preserve sampled answers and timings.
+
+This package includes the experiment runner. Trained weights and GPU measurements are generated by the notebook run.

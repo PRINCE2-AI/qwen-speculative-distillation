@@ -1,0 +1,4 @@
+transformers==4.51.3
+peft==0.15.2
+datasets==3.5.0
+matplotlib>=3.8,<4
