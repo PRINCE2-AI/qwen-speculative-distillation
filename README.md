@@ -4,6 +4,20 @@ Train Qwen2.5-0.5B-Instruct LoRA adapters against a frozen Qwen2.5-3B-Instruct t
 
 ![Three stages of speculative decoding: propose, verify, and commit](decoder-flow.gif)
 
+## Deferred draft forward benchmark
+
+On Kaggle T4, the optimized decoder defers the final draft forward until target verification. A fully accepted block processes the last proposal and bonus token together. On rejection, the draft cache rolls back and processes the correction token. The paired benchmark reused the same Reverse KL checkpoint on 64 fixed GSM8K prompts with three repeats and draft length 5.
+
+| Decoder | Median tok/s | Median request latency | Draft calls per output token | Acceptance |
+|---|---:|---:|---:|---:|
+| Target-only | 23.72 | 5.40 s | — | — |
+| Original Reverse KL | 24.94 | 5.04 s | 1.267 | 75.3% |
+| Deferred-forward Reverse KL | **28.40** | **4.43 s** | **1.054** | **75.2%** |
+
+The optimized decoder was **13.9% faster than original Reverse KL** and **19.8% faster than target-only** in this benchmark. Draft forward calls per output token fell by **16.8%**. These results describe inference performance on this T4 setup.
+
+[Comparison chart](results/draft-forward-comparison.png) · [Summary CSV](results/draft-forward-summary.csv) · [Request timings](results/draft-forward-request-timings.csv) · [Benchmark notebook](kaggle-optimization.ipynb) · [Full benchmark ZIP](https://github.com/PRINCE2-AI/qwen-speculative-distillation/releases/tag/v0.2.0) · [Kaggle run](https://www.kaggle.com/code/primce1/qwen-gsm8k-latency-profile/output?scriptVersionId=383858317)
+
 ## Kaggle T4 results
 
 Both experiments used FP16 and batch size one. The table compares the stock and reverse-KL drafts at the same draft length, selected by the fastest speculative configuration on each dataset.
