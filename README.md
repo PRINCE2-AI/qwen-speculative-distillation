@@ -29,7 +29,7 @@ Both experiments used FP16 and batch size one. The table compares the stock and 
 
 Reverse KL improved acceptance by 1.6 percentage points on GSM8K and 0.3 on MBPP for these configurations. Target-only decoding had the highest measured throughput on both datasets. Each condition ran once, so the small throughput differences between draft variants need repeat measurements.
 
-The 128-token generation cap and strict answer parser limit the reported GSM8K accuracy. MBPP measures decoding performance and saves completions. It does not report pass@1.
+**GSM8K accuracy note.** The historical CSV used a 128-token cap for latency measurement and a strict `####` parser, so its 0.0%–3.13% exact-match scores should not be read as full-length GSM8K accuracy. The exact-arithmetic sampler preserves the target distribution, and `test_sampling_marginal` checks this empirically on a toy distribution. MBPP measures decoding performance and saves completions. It does not report pass@1.
 
 The Kaggle outputs include benchmark CSVs, plots and trained LoRA adapters. Access follows the notebook's sharing settings. [GSM8K run](https://www.kaggle.com/code/primce1/qwen-draft-distillation-and-speculative-decoding/output?scriptVersionId=383814264) · [MBPP run](https://www.kaggle.com/code/primce1/qwen-draft-distillation-and-speculative-decoding/output?scriptVersionId=383814455)
 
@@ -63,6 +63,8 @@ python experiment.py --out results/code --domain code --train 120 --evaluate 48
 ```
 
 The math defaults use 256 training trajectories and 64 held-out prompts to limit initial GPU usage. A larger math run can use `--train 1024 --evaluate 200 --repeats 3`. Pick a new output directory when changing parameters. Reusing an identical run directory resumes finished rollouts, adapters and benchmark conditions. An interrupted adapter trains again from the beginning. For reproducibility across machines, pass immutable dataset and model revisions and use matching PyTorch and GPU setups.
+
+Speculative sweeps use `--defer-last-draft` by default. Use `--no-defer-last-draft` for the original decoder. Keep separate output directories when comparing modes. The historical sweep CSVs used the original decoder. The 28.40 tok/s result comes from the paired T4 benchmark above.
 
 ## Experiment design
 

@@ -242,8 +242,9 @@ def train(args, target, draft, trajectories, objective, path):
 
 def benchmark(args, target, draft, tokenizer, stop, rows, name, gamma):
     prompts = [encode(tokenizer, question, args.domain) for question, _ in rows]
+    defer_last_draft = args.defer_last_draft and draft is not None
     generate(target, prompts[0], min(8, args.eval_tokens), stop, args.temperature,
-             generator(args.seed), draft, gamma)
+             generator(args.seed), draft, gamma, defer_last_draft=defer_last_draft)
     seconds = drafted = accepted = rounds = generated = correct = parsed = 0
     timings, samples = [], []
     torch.cuda.synchronize()
@@ -254,7 +255,8 @@ def benchmark(args, target, draft, tokenizer, stop, rows, name, gamma):
             torch.cuda.synchronize()
             start = time.perf_counter()
             output, proposed, kept, passes = generate(
-                target, prompt, args.eval_tokens, stop, args.temperature, rng, draft, gamma)
+                target, prompt, args.eval_tokens, stop, args.temperature, rng, draft, gamma,
+                defer_last_draft=defer_last_draft)
             torch.cuda.synchronize()
             elapsed = time.perf_counter() - start
             seconds += elapsed
@@ -338,6 +340,8 @@ def main():
                          ("eval-tokens", 128), ("epochs", 1), ("repeats", 1)):
         parser.add_argument(f"--{field}", type=int, default=count)
     parser.add_argument("--gamma", nargs="+", type=int, default=[3, 5, 8])
+    parser.add_argument("--defer-last-draft", action=argparse.BooleanOptionalAction, default=True,
+                        help="Defer the last draft forward during speculative benchmarks (default: on).")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--lr", type=float, default=1e-4)
@@ -358,8 +362,11 @@ def main():
                        json.dumps([train_rows, test_rows]).encode()).hexdigest(),
                    "train_examples": len(train_rows), "eval_examples": len(test_rows)})
     manifest = args.out / "config.json"
-    if manifest.exists() and json.loads(manifest.read_text(encoding="utf-8")) != config:
-        raise SystemExit("Output contains a different experiment. Choose a new --out directory.")
+    if manifest.exists():
+        previous = json.loads(manifest.read_text(encoding="utf-8"))
+        previous.setdefault("defer_last_draft", False)
+        if previous != config:
+            raise SystemExit("Output contains a different experiment. Choose a new --out directory.")
     atomic_json(manifest, config)
 
     results = []
